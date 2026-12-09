@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.py[cod]
+config.json
+app.log*
+translation_cache.db*

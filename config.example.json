@@ -1,0 +1,32 @@
+{
+  "provider": "gemini",
+  "api_base_url": "https://generativelanguage.googleapis.com/v1beta",
+  "api_key": "",
+  "model": "gemini-flash-lite-latest",
+  "target_lang": "vi",
+  "scan_interval_ms": 250,
+  "diff_threshold": 3.2,
+  "min_ocr_confidence": 0.6,
+  "exclude_top_px": 38,
+  "window_keywords": [
+    "MuMu",
+    "模拟器",
+    "MuMuPlayer",
+    "LDPlayer",
+    "雷电",
+    "BlueStacks",
+    "Nox",
+    "夜神",
+    "MEmu",
+    "逍遥",
+    "GameLoop",
+    "scrcpy"
+  ],
+  "overlay_opacity": 238,
+  "max_font_size": 16,
+  "min_font_size": 9,
+  "request_timeout_sec": 20.0,
+  "hotkey_toggle": "F8",
+  "hotkey_refresh": "F9",
+  "hotkey_quit": "F3"
+}
