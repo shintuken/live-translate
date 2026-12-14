@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
+ENV_PATH = BASE_DIR / ".env"
 GLOSSARY_PATH = BASE_DIR / "glossary.json"
 CACHE_DB_PATH = BASE_DIR / "translation_cache.db"
 
@@ -85,12 +87,62 @@ def infer_preset_id(provider: str, base_url: str) -> str:
     return "custom"
 
 
+def _read_env_file(path: Path = ENV_PATH) -> dict[str, str]:
+    """Read optional KEY=VALUE pairs from .env without external dependencies."""
+    if not path.exists():
+        return {}
+    env: dict[str, str] = {}
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                env[key] = val
+    except Exception:
+        pass
+    return env
+
+
+def _apply_env_defaults(cfg: "AppConfig", env_path: Path = ENV_PATH) -> "AppConfig":
+    file_env = _read_env_file(env_path)
+
+    def pick(*names: str) -> str:
+        for name in names:
+            v = file_env.get(name) or os.environ.get(name) or ""
+            if v.strip():
+                return v.strip()
+        return ""
+
+    if not cfg.api_key.strip():
+        env_key = pick(
+            "LIVE_TRANSLATE_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "API_KEY",
+        )
+        if env_key:
+            cfg.api_key = env_key
+        if env_prov := pick("LIVE_TRANSLATE_PROVIDER"):
+            if env_prov in PROVIDER_PRESETS:
+                cfg.provider = env_prov
+        if env_url := pick("LIVE_TRANSLATE_API_BASE_URL"):
+            cfg.api_base_url = env_url
+        if env_model := pick("LIVE_TRANSLATE_MODEL"):
+            cfg.model = env_model
+    return cfg
+
+
 @dataclass
 class AppConfig:
     provider: str = "gemini"  # preset key in PROVIDER_PRESETS
     api_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     api_key: str = ""
-    model: str = "gemini-flash-latest"
+    model: str = "gemini-flash-lite-latest"
     target_lang: str = "vi"  # "vi" | "en"
     scan_interval_ms: int = 250
     diff_threshold: float = 3.2
@@ -121,18 +173,18 @@ class AppConfig:
     hotkey_quit: str = "F3"
 
     @classmethod
-    def load(cls, path: Path = CONFIG_PATH) -> "AppConfig":
+    def load(cls, path: Path = CONFIG_PATH, env_path: Path = ENV_PATH) -> "AppConfig":
         if not path.exists():
-            cfg = cls()
+            cfg = _apply_env_defaults(cls(), env_path)
             cfg.save(path)
             return cfg
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             valid_fields = {f for f in cls.__dataclass_fields__}
             filtered = {k: v for k, v in data.items() if k in valid_fields}
-            return cls(**filtered)
+            return _apply_env_defaults(cls(**filtered), env_path)
         except Exception:
-            return cls()
+            return _apply_env_defaults(cls(), env_path)
 
     def save(self, path: Path = CONFIG_PATH) -> None:
         path.write_text(

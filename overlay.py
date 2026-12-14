@@ -80,6 +80,7 @@ class OverlayWindow(QWidget):
     def clear_overlay(self) -> None:
         self.items = []
         self.update()
+        self.hide()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         if not self.items:

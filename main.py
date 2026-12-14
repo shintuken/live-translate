@@ -51,8 +51,10 @@ class LiveTranslateWorker(QThread):
         self._last_text_sig: tuple[tuple[str, int, int], ...] | None = None
         self._last_had_error: bool = False
         self._empty_streak: int = 0
+        self._run_gen: int = 0
 
     def set_running(self, state: bool) -> None:
+        self._run_gen += 1
         self.running = state
         if state:
             self._empty_streak = 0
@@ -157,6 +159,7 @@ class LiveTranslateWorker(QThread):
                     time.sleep(0.3)
                     continue
 
+                cur_gen = self._run_gen
                 was_forced = self.force_refresh
                 if not self._frame_changed(frame_bgr):
                     if rect != self._last_rect and self._last_text_sig:
@@ -169,6 +172,8 @@ class LiveTranslateWorker(QThread):
                 t_ocr_start = time.perf_counter()
                 blocks = self.ocr.detect_blocks(frame_bgr)
                 ocr_ms = (time.perf_counter() - t_ocr_start) * 1000.0
+                if not self.running or cur_gen != self._run_gen:
+                    continue
                 if not blocks:
                     self._empty_streak += 1
                     if self._empty_streak >= 2 or was_forced:
@@ -194,7 +199,7 @@ class LiveTranslateWorker(QThread):
                 missing_count = len({t for t in texts if t not in cached})
 
                 # Progressive render: show any cached blocks immediately before waiting on API
-                if cached and missing_count > 0:
+                if cached and missing_count > 0 and self.running and cur_gen == self._run_gen:
                     partial_items = [
                         OverlayItem(block=b, translated=cached[b.text])
                         for b in blocks
@@ -207,6 +212,8 @@ class LiveTranslateWorker(QThread):
                     self.status_changed.emit(f"Dịch {missing_count} mục mới...", "#A855F7")
                 mapping, err = self.translator.translate_batch(texts, pre_cached=cached)
                 api_ms = (time.perf_counter() - t_api_start) * 1000.0
+                if not self.running or cur_gen != self._run_gen:
+                    continue
 
                 items = [
                     OverlayItem(block=b, translated=mapping[b.text])
@@ -253,7 +260,11 @@ def main() -> int:
     worker = LiveTranslateWorker(config, ocr, translator)
     log_dlg = LogDialog(bar)
 
-    worker.frame_translated.connect(overlay.update_overlay)
+    def on_frame_translated(left: int, top: int, width: int, height: int, items: list) -> None:
+        if worker.running:
+            overlay.update_overlay(left, top, width, height, items)
+
+    worker.frame_translated.connect(on_frame_translated)
     worker.overlay_moved.connect(overlay.move_overlay)
     worker.overlay_cleared.connect(overlay.clear_overlay)
     worker.status_changed.connect(bar.set_status)
@@ -262,11 +273,14 @@ def main() -> int:
         new_state = not worker.running
         worker.set_running(new_state)
         bar.set_running(new_state)
+        if not new_state:
+            overlay.clear_overlay()
 
     def select_region() -> None:
-        was_running = worker.running
-        if was_running:
+        if worker.running:
             worker.set_running(False)
+            bar.set_running(False)
+            overlay.clear_overlay()
         selector.start()
 
     def on_region_picked(x: int, y: int, w: int, h: int) -> None:

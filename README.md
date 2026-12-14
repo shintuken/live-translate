@@ -10,9 +10,15 @@
 - **Hỗ trợ nhiều API & Tự chẩn đoán:** Chọn Provider tự điền sẵn Base URL và model gợi ý, có nút **`🧪 Test API`** và **`📋 Log`** ghi chi tiết ra `app.log`.
 - **Phím tắt toàn cục tùy chỉnh:** Mặc định `F8` (Bật/Tắt), `F9` (Refresh), `F3` (Tắt ứng dụng) — đổi trực tiếp trong tab `⌨ Phím tắt`.
 
-## Cài đặt & Chạy
-```powershell
-python -m venv .venv
-.venv\Scripts\pip.exe install -r requirements.txt
-```
-Sau đó nhấp đúp `run.bat` (tự khởi chạy không hiện cửa sổ CMD), bấm **`⚙ Cài đặt`** để dán API Key (hoặc copy `config.example.json` thành `config.json`) rồi nhấn `F8` để bắt đầu.
+## Cài đặt & Chạy trên máy mới
+Yêu cầu máy đã cài **Python 3.10+** (khi cài nhớ tick **Add Python to PATH**).
+
+1. Clone repo về máy:
+   ```powershell
+   git clone https://github.com/shintuken/live-translate.git
+   cd live-translate
+   ```
+2. **Nhấp đúp `run.bat`**:
+   - Lần đầu tiên chạy trên máy mới, `run.bat` sẽ **tự động tạo `.venv`**, tự cài toàn bộ thư viện trong `requirements.txt`, tạo sẵn `config.json` (nếu chưa có) rồi mở app.
+   - Các lần sau chỉ mở app ngay lập tức và tự đóng cửa sổ CMD.
+3. Bấm **`⚙ Cài đặt`** trên thanh nổi để nhập API Key (hoặc tùy chọn copy `.env.example` $\rightarrow$ `.env` để điền `LIVE_TRANSLATE_API_KEY`), rồi nhấn `F8` để bắt đầu dịch. *(Khi bấm Pause / `F8`, chữ đã dịch tự ẩn ngay lập tức).*
