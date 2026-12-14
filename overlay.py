@@ -551,6 +551,7 @@ class ControlBar(QWidget):
     toggle_requested = Signal()
     refresh_requested = Signal()
     region_requested = Signal()
+    dialogue_toggled = Signal(bool)
     target_mode_changed = Signal(str, int, str)
     lang_toggled = Signal(str)
     settings_requested = Signal()
@@ -583,6 +584,7 @@ class ControlBar(QWidget):
                 padding: 5px 9px;
             }
             QPushButton:hover { background-color: #3A4E5E; }
+            QPushButton:checked { background-color: #0284C7; font-weight: 600; }
             QPushButton#Primary { background-color: #EA580C; font-weight: 600; }
             QPushButton#Primary:hover { background-color: #F97316; }
             """
@@ -607,6 +609,11 @@ class ControlBar(QWidget):
         self.region_btn = QPushButton("Chọn vùng")
         self.region_btn.clicked.connect(self.region_requested)
 
+        self.dialogue_btn = QPushButton("💬 Thoại")
+        self.dialogue_btn.setCheckable(True)
+        self.dialogue_btn.setToolTip("Chỉ quét 36% đáy cửa sổ (siêu nhạy & nhanh gấp 3x cho hội thoại)")
+        self.dialogue_btn.toggled.connect(self.dialogue_toggled)
+
         self.lang_btn = QPushButton("→ VI" if config.target_lang == "vi" else "→ EN")
         self.lang_btn.clicked.connect(self._on_lang_click)
 
@@ -629,6 +636,7 @@ class ControlBar(QWidget):
             self.toggle_btn,
             self.mode_btn,
             self.region_btn,
+            self.dialogue_btn,
             self.lang_btn,
             self.refresh_btn,
             self.settings_btn,

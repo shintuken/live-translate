@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import logging
 import sys
 import time
 
+import cv2
 import mss
 import numpy as np
 from PySide6.QtCore import QThread, Signal
@@ -26,6 +28,9 @@ from window_tracker import (
 HOTKEY_TOGGLE_ID = 1
 HOTKEY_REFRESH_ID = 2
 HOTKEY_QUIT_ID = 3
+VK_LBUTTON = 0x01
+VK_RETURN = 0x0D
+VK_SPACE = 0x20
 logger = logging.getLogger("mumu_translate")
 
 
@@ -45,48 +50,77 @@ class LiveTranslateWorker(QThread):
         self.force_refresh = False
         self.custom_region: tuple[int, int, int, int] | None = None
         self.track_mode: str = "auto_emulator"  # "auto_emulator" | "active_window" | "pinned_hwnd" | "custom_region"
+        self.dialogue_mode: bool = False
         self._tracked_hwnd: int | None = None
         self._prev_thumb: np.ndarray | None = None
+        self._last_boxes_thumb: list[tuple[int, int, int, int]] = []
         self._last_rect: tuple[int, int, int, int] | None = None
         self._last_text_sig: tuple[tuple[str, int, int], ...] | None = None
         self._last_had_error: bool = False
         self._empty_streak: int = 0
         self._run_gen: int = 0
+        # Stability debounce & click/Space event trigger state
+        self._pending_ocr: bool = False
+        self._first_change_ts: float = 0.0
+        self._last_change_ts: float = 0.0
+        self._input_trigger_at: float = 0.0
+        self._prev_inputs: dict[int, bool] = {VK_LBUTTON: False, VK_SPACE: False, VK_RETURN: False}
+
+    def _reset_detection_state(self) -> None:
+        self._prev_thumb = None
+        self._last_boxes_thumb = []
+        self._last_text_sig = None
+        self._empty_streak = 0
+        self._pending_ocr = False
+        self._input_trigger_at = 0.0
 
     def set_running(self, state: bool) -> None:
         self._run_gen += 1
         self.running = state
         if state:
             self._empty_streak = 0
+            self._pending_ocr = False
+            self._input_trigger_at = 0.0
             self.force_refresh = True
         else:
-            self._last_text_sig = None
-            self._empty_streak = 0
+            self._reset_detection_state()
             self.overlay_cleared.emit()
             self.status_changed.emit("Tạm dừng", "#94A3B8")
 
     def set_custom_region(self, rect: tuple[int, int, int, int] | None) -> None:
         self.custom_region = rect
         self.track_mode = "custom_region" if rect is not None else "auto_emulator"
-        self._prev_thumb = None
-        self._last_text_sig = None
-        self._empty_streak = 0
+        if rect is not None:
+            self.dialogue_mode = False
+        self._reset_detection_state()
+        self.force_refresh = True
+
+    def set_dialogue_mode(self, enabled: bool) -> None:
+        self.dialogue_mode = enabled
+        if enabled and self.track_mode == "custom_region":
+            self.custom_region = None
+            self.track_mode = "auto_emulator"
+        self._reset_detection_state()
         self.force_refresh = True
 
     def set_target_mode(self, mode: str, hwnd: int = 0) -> None:
         self.track_mode = mode
         self.custom_region = None
         self._tracked_hwnd = hwnd if mode == "pinned_hwnd" and hwnd else None
-        self._prev_thumb = None
-        self._last_text_sig = None
-        self._empty_streak = 0
+        self._reset_detection_state()
         self.force_refresh = True
 
     def trigger_refresh(self) -> None:
-        self._prev_thumb = None
-        self._last_text_sig = None
-        self._empty_streak = 0
+        self._reset_detection_state()
         self.force_refresh = True
+
+    def _apply_dialogue_crop(self, rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        if not self.dialogue_mode:
+            return rect
+        left, top, width, height = rect
+        ratio = max(0.18, min(0.75, float(self.config.dialogue_bottom_ratio)))
+        crop_h = max(80, int(height * ratio))
+        return (left, top + (height - crop_h), width, crop_h)
 
     def _resolve_capture_rect(self) -> tuple[int, int, int, int] | None:
         if self.track_mode == "custom_region" and self.custom_region is not None:
@@ -96,42 +130,96 @@ class LiveTranslateWorker(QThread):
             if not self._tracked_hwnd:
                 return None
             info = get_window_region(self._tracked_hwnd, self.config.exclude_top_px)
-            return (info.left, info.top, info.width, info.height) if info else None
+            return self._apply_dialogue_crop((info.left, info.top, info.width, info.height)) if info else None
 
         if self.track_mode == "active_window":
             fg = get_foreground_target_window(self.config.exclude_top_px)
             if fg:
                 self._tracked_hwnd = fg.hwnd
-                return (fg.left, fg.top, fg.width, fg.height)
+                return self._apply_dialogue_crop((fg.left, fg.top, fg.width, fg.height))
             if self._tracked_hwnd:
                 info = get_window_region(self._tracked_hwnd, self.config.exclude_top_px)
                 if info:
-                    return (info.left, info.top, info.width, info.height)
+                    return self._apply_dialogue_crop((info.left, info.top, info.width, info.height))
             return None
 
         # Default: auto_emulator (MuMu, LDPlayer, BlueStacks, Nox, MEmu, GameLoop, scrcpy...)
         found = find_emulator_window(self.config.window_keywords, self.config.exclude_top_px)
         if found:
             self._tracked_hwnd = found.hwnd
-            return (found.left, found.top, found.width, found.height)
+            return self._apply_dialogue_crop((found.left, found.top, found.width, found.height))
         return None
 
+    def _poll_user_input(self, rect: tuple[int, int, int, int]) -> None:
+        """Detect Left-Click / Space / Enter inside target window to trigger a check after dialogue advances."""
+        u32 = ctypes.windll.user32
+        lbtn = bool(u32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+        space = bool(u32.GetAsyncKeyState(VK_SPACE) & 0x8000)
+        enter = bool(u32.GetAsyncKeyState(VK_RETURN) & 0x8000)
+
+        clicked = lbtn and not self._prev_inputs[VK_LBUTTON]
+        key_adv = (space and not self._prev_inputs[VK_SPACE]) or (enter and not self._prev_inputs[VK_RETURN])
+        self._prev_inputs[VK_LBUTTON] = lbtn
+        self._prev_inputs[VK_SPACE] = space
+        self._prev_inputs[VK_RETURN] = enter
+
+        if not (clicked or key_adv):
+            return
+
+        fg = int(u32.GetForegroundWindow())
+        in_target = bool(self._tracked_hwnd and fg == self._tracked_hwnd)
+        if not in_target and clicked:
+            pt = wintypes.POINT()
+            if u32.GetCursorPos(ctypes.byref(pt)):
+                left, top, width, height = rect
+                in_target = (left <= pt.x <= left + width) and (top <= pt.y <= top + height)
+
+        if in_target:
+            # Schedule a lightweight OCR verification ~340ms after user advances dialogue
+            self._input_trigger_at = time.monotonic() + 0.34
+
     def _frame_changed(self, frame_bgr: np.ndarray) -> bool:
-        # Downsample fast to 160x90 grayscale for instant diffing
-        h, w, _ = frame_bgr.shape
-        step_y = max(1, h // 90)
-        step_x = max(1, w // 160)
-        thumb = frame_bgr[::step_y, ::step_x, 1].astype(np.int16)
+        """Detect both whole-screen changes and localized single-line text changes (8x6 grid + active text ROIs)."""
+        thumb = cv2.resize(frame_bgr[:, :, 1], (160, 96), interpolation=cv2.INTER_AREA).astype(np.int16)
         if self._prev_thumb is None or self._prev_thumb.shape != thumb.shape or self.force_refresh:
             self._prev_thumb = thumb
             self.force_refresh = False
             return True
 
-        diff = float(np.mean(np.abs(thumb - self._prev_thumb)))
-        if diff >= self.config.diff_threshold:
+        abs_diff = np.abs(thumb - self._prev_thumb)
+        global_diff = float(abs_diff.mean())
+        max_tile_diff = float(abs_diff.reshape(6, 16, 8, 20).mean(axis=(1, 3)).max())
+
+        roi_diff = 0.0
+        for tx1, ty1, tx2, ty2 in self._last_boxes_thumb:
+            patch = abs_diff[ty1:ty2, tx1:tx2]
+            if patch.size > 0:
+                d = float(patch.mean())
+                if d > roi_diff:
+                    roi_diff = d
+
+        tile_thresh = max(5.0, self.config.diff_threshold * 2.2)
+        roi_thresh = max(4.0, self.config.diff_threshold * 1.4)
+
+        if global_diff >= self.config.diff_threshold or max_tile_diff >= tile_thresh or roi_diff >= roi_thresh:
             self._prev_thumb = thumb
             return True
         return False
+
+    def _store_text_rois(self, blocks: list, frame_w: int, frame_h: int) -> None:
+        if frame_w <= 0 or frame_h <= 0:
+            self._last_boxes_thumb = []
+            return
+        sx = 160.0 / frame_w
+        sy = 96.0 / frame_h
+        rois: list[tuple[int, int, int, int]] = []
+        for b in blocks:
+            tx1 = max(0, int(b.x1 * sx) - 1)
+            ty1 = max(0, int(b.y1 * sy) - 1)
+            tx2 = min(160, max(tx1 + 2, int(b.x2 * sx) + 2))
+            ty2 = min(96, max(ty1 + 2, int(b.y2 * sy) + 2))
+            rois.append((tx1, ty1, tx2, ty2))
+        self._last_boxes_thumb = rois
 
     def run(self) -> None:
         mss_cls = getattr(mss, "MSS", mss.mss)
@@ -161,13 +249,37 @@ class LiveTranslateWorker(QThread):
 
                 cur_gen = self._run_gen
                 was_forced = self.force_refresh
-                if not self._frame_changed(frame_bgr):
-                    if rect != self._last_rect and self._last_text_sig:
-                        self.overlay_moved.emit(left, top, width, height)
-                        self._last_rect = rect
-                    time.sleep(self.config.scan_interval_ms / 1000.0)
-                    continue
+                now = time.monotonic()
+                self._poll_user_input(rect)
+                input_due = self._input_trigger_at > 0.0 and now >= self._input_trigger_at
+                if input_due:
+                    self._input_trigger_at = 0.0
 
+                changed = self._frame_changed(frame_bgr)
+                settle_sec = max(0.0, self.config.settle_delay_ms / 1000.0)
+
+                if not was_forced:
+                    if changed:
+                        if not self._pending_ocr:
+                            self._pending_ocr = True
+                            self._first_change_ts = now
+                        self._last_change_ts = now
+                        # Wait briefly so typewriter text finishes before running OCR/API (capped at 0.9s)
+                        if settle_sec > 0.0 and (now - self._first_change_ts) < 0.90:
+                            time.sleep(min(0.09, settle_sec / 2.0))
+                            continue
+                    elif self._pending_ocr:
+                        if (now - self._last_change_ts) < settle_sec and (now - self._first_change_ts) < 0.90:
+                            time.sleep(0.08)
+                            continue
+                    elif not input_due:
+                        if rect != self._last_rect and self._last_text_sig:
+                            self.overlay_moved.emit(left, top, width, height)
+                            self._last_rect = rect
+                        time.sleep(min(0.10, self.config.scan_interval_ms / 1000.0))
+                        continue
+
+                self._pending_ocr = False
                 self.status_changed.emit("Đang đọc...", "#38BDF8")
                 t_ocr_start = time.perf_counter()
                 blocks = self.ocr.detect_blocks(frame_bgr)
@@ -178,6 +290,7 @@ class LiveTranslateWorker(QThread):
                     self._empty_streak += 1
                     if self._empty_streak >= 2 or was_forced:
                         self._last_text_sig = None
+                        self._last_boxes_thumb = []
                         self._last_had_error = False
                         self.overlay_cleared.emit()
                         self.status_changed.emit("Đang theo dõi", "#22C55E")
@@ -185,6 +298,7 @@ class LiveTranslateWorker(QThread):
                     continue
 
                 self._empty_streak = 0
+                self._store_text_rois(blocks, width, height)
                 text_sig = tuple((b.text, b.x1 // 10, b.y1 // 10) for b in blocks)
                 if not was_forced and not self._last_had_error and text_sig == self._last_text_sig:
                     if rect != self._last_rect:
@@ -284,10 +398,17 @@ def main() -> int:
         selector.start()
 
     def on_region_picked(x: int, y: int, w: int, h: int) -> None:
+        bar.dialogue_btn.blockSignals(True)
+        bar.dialogue_btn.setChecked(False)
+        bar.dialogue_btn.blockSignals(False)
         worker.set_custom_region((x, y, w, h))
         bar.mode_btn.setText("📐 Vùng chọn ▾")
         worker.set_running(True)
         bar.set_running(True)
+
+    def on_dialogue_toggled(enabled: bool) -> None:
+        worker.set_dialogue_mode(enabled)
+        logger.info("[DIALOGUE] bottom_only=%s", enabled)
 
     def on_target_mode_changed(mode: str, hwnd: int, label: str) -> None:
         worker.set_target_mode(mode, hwnd)
@@ -346,6 +467,7 @@ def main() -> int:
     bar.toggle_requested.connect(toggle_running)
     bar.refresh_requested.connect(worker.trigger_refresh)
     bar.region_requested.connect(select_region)
+    bar.dialogue_toggled.connect(on_dialogue_toggled)
     bar.target_mode_changed.connect(on_target_mode_changed)
     bar.lang_toggled.connect(on_lang_toggled)
     bar.settings_requested.connect(open_settings)

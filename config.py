@@ -146,6 +146,8 @@ class AppConfig:
     target_lang: str = "vi"  # "vi" | "en"
     scan_interval_ms: int = 250
     diff_threshold: float = 3.2
+    settle_delay_ms: int = 260
+    dialogue_bottom_ratio: float = 0.36
     min_ocr_confidence: float = 0.60
     exclude_top_px: int = 38
     window_keywords: list[str] = field(
