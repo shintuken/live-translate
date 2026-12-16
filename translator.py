@@ -14,6 +14,14 @@ from app_logger import mask_secret
 from config import AppConfig, CACHE_DB_PATH, PROVIDER_PRESETS
 
 logger = logging.getLogger("mumu_translate")
+GEMINI_FALLBACK_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemma-4-26b-a4b-it",
+    "gemma-4-31b-it",
+)
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 
 
 class TranslationCache:
@@ -76,6 +84,7 @@ class ApiTranslator:
         self.cache = TranslationCache()
         self._client = httpx.Client(timeout=config.request_timeout_sec)
         self._no_thinking_unsupported: set[str] = set()
+        self._model_cooldown_until: dict[str, float] = {}
 
     def update_settings(self, config: AppConfig, glossary: dict[str, str]) -> None:
         self.config = config
@@ -169,41 +178,96 @@ class ApiTranslator:
             len(items),
         )
         if protocol == "gemini":
-            try:
-                res, url = self._call_gemini(items, target_lang, cfg)
-            except httpx.HTTPStatusError as exc:
-                body_l = exc.response.text.lower()
-                if (
-                    exc.response.status_code == 404
-                    and "no longer available to new users" in body_l
-                ):
-                    old_model = cfg.model
-                    for fallback_model in (
-                        "gemini-flash-lite-latest",
-                        "gemini-3.5-flash-lite",
-                        "gemini-flash-latest",
-                    ):
-                        if fallback_model == old_model:
-                            continue
-                        try:
-                            cfg.model = fallback_model
-                            res, url = self._call_gemini(items, target_lang, cfg)
+            primary = (cfg.model.strip() or "gemini-flash-lite-latest").removeprefix("models/")
+            all_candidates = [primary] + [m for m in GEMINI_FALLBACK_MODELS if m != primary]
+            now = time.monotonic()
+            ready = [m for m in all_candidates if now >= self._model_cooldown_until.get(m, 0.0)]
+            cooling = sorted(
+                (m for m in all_candidates if now < self._model_cooldown_until.get(m, 0.0)),
+                key=lambda m: self._model_cooldown_until.get(m, 0.0),
+            )
+            ordered = ready if ready else cooling[:2]
+
+            last_exc: Exception | None = None
+            primary_deprecated = False
+            for idx, candidate in enumerate(ordered):
+                cfg.model = candidate
+                try:
+                    res, url = self._call_gemini(items, target_lang, cfg)
+                    if candidate != primary:
+                        if primary_deprecated:
                             logger.info(
                                 "[AUTO-SWITCH] Model '%s' khong kha dung -> tu dong chuyen sang '%s'",
-                                old_model,
-                                fallback_model,
+                                primary,
+                                candidate,
                             )
                             if cfg is self.config:
                                 cfg.save()
-                            return res, protocol, url
-                        except httpx.HTTPStatusError:
+                        else:
+                            logger.info(
+                                "[FAILOVER OK] Dich thanh cong bang model du phong '%s' (model chinh: '%s')",
+                                candidate,
+                                primary,
+                            )
+                            cfg.model = primary
+                    return res, protocol, url
+                except httpx.HTTPStatusError as exc:
+                    last_exc = exc
+                    status = exc.response.status_code
+                    body_l = exc.response.text.lower()
+                    if status == 404 and "no longer available to new users" in body_l:
+                        if candidate == primary:
+                            primary_deprecated = True
+                        self._model_cooldown_until[candidate] = time.monotonic() + 3600.0
+                        continue
+                    if status in TRANSIENT_HTTP_CODES:
+                        cooldown_s = 45.0 if status == 429 else 20.0
+                        self._model_cooldown_until[candidate] = time.monotonic() + cooldown_s
+                        if idx + 1 < len(ordered):
+                            logger.warning(
+                                "[FAILOVER] Model '%s' bao HTTP %d -> tam nghi %.0fs va chuyen sang '%s'",
+                                candidate,
+                                status,
+                                cooldown_s,
+                                ordered[idx + 1],
+                            )
                             continue
-                    cfg.model = old_model
-                raise
+                    cfg.model = primary
+                    raise
+                except httpx.TimeoutException as exc:
+                    last_exc = exc
+                    self._model_cooldown_until[candidate] = time.monotonic() + 20.0
+                    if idx + 1 < len(ordered):
+                        logger.warning(
+                            "[FAILOVER] Model '%s' bi timeout -> chuyen tam sang '%s'",
+                            candidate,
+                            ordered[idx + 1],
+                        )
+                        continue
+                    cfg.model = primary
+                    raise
+            cfg.model = primary
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("No Gemini candidate succeeded")
         elif protocol == "anthropic":
-            res, url = self._call_anthropic(items, target_lang, cfg)
+            try:
+                res, url = self._call_anthropic(items, target_lang, cfg)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in TRANSIENT_HTTP_CODES:
+                    time.sleep(0.4)
+                    res, url = self._call_anthropic(items, target_lang, cfg)
+                else:
+                    raise
         else:
-            res, url = self._call_openai_compatible(items, target_lang, cfg)
+            try:
+                res, url = self._call_openai_compatible(items, target_lang, cfg)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in TRANSIENT_HTTP_CODES:
+                    time.sleep(0.4)
+                    res, url = self._call_openai_compatible(items, target_lang, cfg)
+                else:
+                    raise
         return res, protocol, url
 
     def _probe_gemini_models(self, base: str, api_key: str) -> str:
@@ -336,10 +400,11 @@ class ApiTranslator:
         model = (cfg.model.strip() or "gemini-flash-lite-latest").removeprefix("models/")
         url = f"{base}/models/{model}:generateContent"
         params = {"key": cfg.api_key.strip()}
-        gen_cfg: dict = {
-            "temperature": 0.1,
-            "responseMimeType": "application/json",
-        }
+        is_gemma = model.lower().startswith("gemma-")
+        gen_cfg: dict = {"temperature": 0.1}
+        if not is_gemma:
+            gen_cfg["responseMimeType"] = "application/json"
+
         use_no_think = (
             "gemini-" in model.lower()
             and "2.0" not in model.lower()
@@ -349,11 +414,17 @@ class ApiTranslator:
         if use_no_think:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
-        payload = {
-            "system_instruction": {"parts": [{"text": sys_prompt}]},
-            "contents": [{"parts": [{"text": user_prompt}]}],
-            "generationConfig": gen_cfg,
-        }
+        if is_gemma:
+            payload = {
+                "contents": [{"parts": [{"text": f"{sys_prompt}\n\nInput JSON:\n{user_prompt}"}]}],
+                "generationConfig": gen_cfg,
+            }
+        else:
+            payload = {
+                "system_instruction": {"parts": [{"text": sys_prompt}]},
+                "contents": [{"parts": [{"text": user_prompt}]}],
+                "generationConfig": gen_cfg,
+            }
         try:
             resp = self._client.post(url, params=params, json=payload)
             resp.raise_for_status()
@@ -362,10 +433,6 @@ class ApiTranslator:
                 self._no_thinking_unsupported.add(model)
                 gen_cfg.pop("thinkingConfig", None)
                 logger.info("[API] Model '%s' khong ho tro thinkingBudget=0 -> tu dong bo tham so nay", model)
-                resp = self._client.post(url, params=params, json=payload)
-                resp.raise_for_status()
-            elif exc.response.status_code == 503:
-                time.sleep(0.35)
                 resp = self._client.post(url, params=params, json=payload)
                 resp.raise_for_status()
             else:

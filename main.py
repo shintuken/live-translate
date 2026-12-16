@@ -342,6 +342,10 @@ class LiveTranslateWorker(QThread):
 
                 if err:
                     self.status_changed.emit(err, "#EF4444")
+                    # Back off briefly on rate-limit/overload errors to avoid hammering the API
+                    if "HTTP 429" in err or "HTTP 503" in err:
+                        time.sleep(1.5)
+                        continue
                 else:
                     total_s = (ocr_ms + api_ms) / 1000.0
                     logger.info(
